@@ -48,7 +48,7 @@ def create_table():
     CREATE TABLE IF NOT EXISTS {TABLE_NAME} (
         staging_id SERIAL PRIMARY KEY,
         vendor_name TEXT NOT NULL DEFAULT 'OpenSearch',
-        source_url TEXT UNIQUE,
+        source_url TEXT UNIQUE NOT NULL,
         raw_data JSONB NOT NULL,
         processed BOOLEAN DEFAULT FALSE,
         processed_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
@@ -58,6 +58,7 @@ def create_table():
         with conn.cursor() as cur:
             cur.execute(ddl)
             conn.commit()
+    print(f"✅ Table '{TABLE_NAME}' ensured.")
 
 def insert_advisory(source_url, raw_data):
     with get_conn() as conn:
@@ -90,44 +91,42 @@ def normalize_href(href):
         return urljoin(GITHUB_BASE, href)
     return href
 
-def get_h3_section_text(soup, heading):
+def get_section_text_only(soup, heading_text):
+    """Extract only text from section, no links"""
     for h in soup.find_all(["h2", "h3"]):
-        if heading.lower() in h.get_text(" ", strip=True).lower():
+        if heading_text.lower() in h.get_text(" ", strip=True).lower():
             parts = []
             for sib in h.find_next_siblings():
-                if sib.name in ["h1","h2","h3"]:
+                if sib.name in ["h1", "h2", "h3", "div"]:
                     break
-                if sib.name == "p":
-                    parts.append(sib.get_text(" ", strip=True))
-                elif sib.name == "ul":
-                    for li in sib.find_all("li"):
-                        parts.append(li.get_text(" ", strip=True))
+                parts.append(sib.get_text(" ", strip=True))
             return "\n".join(parts).strip() if parts else None
     return None
 
-def get_links_section_after_h3(soup, heading_text):
-    for h in soup.find_all(["h2","h3"]):
+def get_section_text_and_links(soup, heading_text):
+    """Extract text and links for References and Other Information"""
+    for h in soup.find_all(["h2", "h3"]):
         if heading_text.lower() in h.get_text(" ", strip=True).lower():
-            links = []
+            texts, links = [], []
             for sib in h.find_next_siblings():
-                if sib.name in ["h1","h2","h3"]:
+                if sib.name in ["h1", "h2", "h3", "div"]:
                     break
-                for li in sib.find_all("li"):
-                    a = li.find("a", href=True)
-                    if a:
-                        links.append({
-                            "text": a.get_text(" ", strip=True),
-                            "href": normalize_href(a["href"])
-                        })
-            return links
-    return []
+                text = sib.get_text(" ", strip=True)
+                if text:
+                    texts.append(text)
+                for a in sib.find_all("a", href=True):
+                    links.append({
+                        "text": a.get_text(" ", strip=True),
+                        "href": normalize_href(a["href"])
+                    })
+            return {"text": "\n".join(texts).strip(), "links": links}
+    return {"text": "", "links": []}
 
 # ---------------------------
 # Extract CWE IDs
 # ---------------------------
 def extract_cwes(soup):
-    cwes = []
-    seen = set()
+    cwes, seen = [], set()
     for span in soup.select("div.js-repository-advisory-details details summary span"):
         text = span.get_text(strip=True)
         if text.upper().startswith("CWE-") and text not in seen:
@@ -136,8 +135,7 @@ def extract_cwes(soup):
     return cwes
 
 def extract_cwe_data(soup):
-    cwe_list = []
-    seen = set()
+    cwe_list, seen = [], set()
     for a in soup.find_all("a", href=True):
         text = a.get_text(" ", strip=True)
         if re.match(r"CWE-\d+", text) and text not in seen:
@@ -173,10 +171,7 @@ def extract_sidebar_data(soup):
             if label_tag:
                 sidebar_data["Severity"] = label_tag.get_text(strip=True)
         elif key.lower() == "weaknesses":
-            cwe_list = []
-            for a_tag in item.select("a[href]"):
-                if re.match(r"CWE-\d+", a_tag.text.strip()):
-                    cwe_list.append(a_tag.text.strip())
+            cwe_list = [a_tag.text.strip() for a_tag in item.select("a[href]") if re.match(r"CWE-\d+", a_tag.text.strip())]
             if cwe_list:
                 sidebar_data["Weaknesses"] = ", ".join(cwe_list)
     return sidebar_data
@@ -190,22 +185,11 @@ def extract_products(soup):
         for row in box.select("div.Bow-row"):
             pkg_tag = row.select_one("span.f4.color-fg-default.text-bold")
             extra_tag = row.select_one("span.color-fg-muted")
-            if pkg_tag:
-                pkg_name = pkg_tag.get_text(strip=True)
-                extra_info = extra_tag.get_text(strip=True) if extra_tag else ""
-            else:
-                pkg_name = "No package listed"
-                extra_tag = row.select_one("span.f4.color-fg-muted")
-                extra_info = extra_tag.get_text(strip=True) if extra_tag else ""
-            affected_divs = row.select("div.col-6.col-md-3.py-2.py-md-0.pr-2 div.f4.color-fg-default")
-            affected_versions = [v.get_text(strip=True) for v in affected_divs]
-            patched_divs = row.select("div.col-6.col-md-3.py-2.py-md-0:not(.pr-2) div.f4.color-fg-default")
-            patched_versions = [v.get_text(strip=True) for v in patched_divs]
-            products[pkg_name] = {
-                "Info": extra_info,
-                "Affected": affected_versions,
-                "Patched": patched_versions
-            }
+            pkg_name = pkg_tag.get_text(strip=True) if pkg_tag else "No package listed"
+            extra_info = extra_tag.get_text(strip=True) if extra_tag else ""
+            affected_versions = [v.get_text(strip=True) for v in row.select("div.col-6.col-md-3.py-2.py-md-0.pr-2 div.f4.color-fg-default")]
+            patched_versions = [v.get_text(strip=True) for v in row.select("div.col-6.col-md-3.py-2.py-md-0:not(.pr-2) div.f4.color-fg-default")]
+            products[pkg_name] = {"Info": extra_info, "Affected": affected_versions, "Patched": patched_versions}
     return products
 
 # ---------------------------
@@ -218,18 +202,17 @@ def fetch_advisory_details(link):
         soup = BeautifulSoup(resp.text, "html.parser")
         data = {}
         data["Sidebar_Data"] = extract_sidebar_data(soup)
-        data["CVE_ID"] = (
-            data["Sidebar_Data"].get("CVE ID")
-            or re.search(r"(CVE-\d{4}-\d{4,7})", resp.text)
-        )
+        data["CVE_ID"] = data["Sidebar_Data"].get("CVE ID") or re.search(r"(CVE-\d{4}-\d{4,7})", resp.text)
         data["CWEs"] = extract_cwes(soup)
         data["CWE_Data"] = extract_cwe_data(soup)
-        data["Patched"] = get_h3_section_text(soup, "Patches")
-        data["Description"] = get_h3_section_text(soup, "description")
-        data["Impact"] = get_h3_section_text(soup, "impact")
-        data["Workarounds"] = get_h3_section_text(soup, "workaround")
-        data["References"] = get_links_section_after_h3(soup, "references")
-        data["Other_Information_Links"] = get_links_section_after_h3(soup, "for more information")
+        # Text-only sections
+        data["Patched"] = get_section_text_only(soup, "patches")
+        data["Description"] = get_section_text_only(soup, "description")
+        data["Impact"] = get_section_text_only(soup, "impact")
+        data["Workarounds"] = get_section_text_only(soup, "workaround")
+        # Sections with links
+        data["References"] = get_section_text_and_links(soup, "references")
+        data["Other_Information"] = get_section_text_and_links(soup, "for more information")
         data["Products"] = extract_products(soup)
         return data
     except Exception as e:
@@ -245,11 +228,12 @@ def parse_advisories(soup):
             title_tag = row.find("a", class_=re.compile(r"Link--primary|link-primary", re.I)) or row.find("a", href=True)
             if not title_tag: continue
             link = urljoin(GITHUB_BASE, title_tag["href"])
-            ghsa_id = row.find("div", class_=re.compile(r"text-small", re.I))
-            ghsa_id = ghsa_id.get_text(" ", strip=True).split()[0] if ghsa_id else None
+            ghsa_id_tag = row.find("div", class_=re.compile(r"text-small", re.I))
+            ghsa_id = ghsa_id_tag.get_text(" ", strip=True).split()[0] if ghsa_id_tag else None
             date_tag = row.find("relative-time")
             date = date_tag["datetime"] if date_tag else None
-            severity = row.find("span", class_=re.compile(r"Label", re.I)).get_text(strip=True) if row.find("span", class_=re.compile(r"Label", re.I)) else None
+            severity_tag = row.find("span", class_=re.compile(r"Label", re.I))
+            severity = severity_tag.get_text(strip=True) if severity_tag else None
             advisories.append({
                 "Title": title_tag.get_text(" ", strip=True),
                 "Link": link,
